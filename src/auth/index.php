@@ -10,7 +10,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $q = $db->prepare("SELECT * FROM users WHERE username=?");
         $q->execute([trim($_POST['username'] ?? '')]);
         $row = $q->fetch();
-        if ($row && password_verify($_POST['password'] ?? '', $row['password_hash'])) {
+        if ($row && password_verify(strtolower($_POST['password'] ?? ''), $row['password_hash'])) {
             session_regenerate_id(true);
             $_SESSION['user'] = ['id'=>$row['id'],'username'=>$row['username'],'full_name'=>$row['full_name'],'role'=>$row['role']];
             $_SESSION['fails'] = 0;
@@ -52,3 +52,4 @@ include 'header.php';
   </div>
 </section>
 <?php include 'footer.php'; ?>
+
