@@ -1,0 +1,37 @@
+name: ESRS CI
+
+on:
+  push:
+    branches: ['feature/**', 'hotfix/**', main]
+  pull_request:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  quality-checks:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check the ESRS change log
+        run: |
+          for n in 1 2 3 4; do
+            id="CR-00$n"
+            row="| $id |"
+            test "$(grep -Fc "$row" docs/Change_Log.md)" = 1
+            grep -F "$row" docs/Change_Log.md | grep -Fq "/issues/$((8+n)))"
+            echo "$id OK"
+          done
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+
+      - name: Check PHP syntax
+        run: |
+          find src -name '*.php' -print -quit | grep -q .
+          find src -name '*.php' -print0 | xargs -0 -n1 php -l
