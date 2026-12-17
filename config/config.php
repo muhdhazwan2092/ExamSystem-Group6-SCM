@@ -33,6 +33,10 @@ $cols = array_column($db->query("PRAGMA table_info(submissions)")->fetchAll(), '
 if (!in_array('reject_reason', $cols))   $db->exec("ALTER TABLE submissions ADD COLUMN reject_reason TEXT");
 if (!in_array('resubmit_count', $cols))  $db->exec("ALTER TABLE submissions ADD COLUMN resubmit_count INTEGER NOT NULL DEFAULT 0");
 
+// CR-003: indexes for the student record list and the administrator Pending list
+$db->exec("CREATE INDEX IF NOT EXISTS idx_submissions_student     ON submissions(student_id)");
+$db->exec("CREATE INDEX IF NOT EXISTS idx_submissions_status      ON submissions(status)");
+$db->exec("CREATE INDEX IF NOT EXISTS idx_submissions_reviewed_by ON submissions(reviewed_by)");
 
 // Seed demo accounts on first run
 if ($db->query("SELECT COUNT(*) c FROM users")->fetch()['c'] == 0) {

@@ -1,14 +1,21 @@
 <?php
+// Records page - CR-003 optimised queries
 // Records page - CR-002 export link
 require 'config.php';
 $u = require_login();
 $isAdmin = $u['role'] === 'admin';
 if ($isAdmin) {
-    $rows = $db->query("SELECT s.*, u.full_name, ru.full_name AS reviewer FROM submissions s JOIN users u ON u.id=s.student_id
-                        LEFT JOIN users ru ON ru.id=s.reviewed_by ORDER BY (s.status='Pending') DESC, s.id DESC")->fetchAll();
+        $rows = $db->query("SELECT s.id, s.subject_code, s.assessment_title, s.submission_date, s.submission_ref, s.status,
+                               s.resubmit_count, s.reject_reason, s.reviewed_at, u.full_name, ru.full_name AS reviewer
+                        FROM submissions s JOIN users u ON u.id=s.student_id
+                        LEFT JOIN users ru ON ru.id=s.reviewed_by
+                        ORDER BY (s.status='Pending') DESC, s.id DESC")->fetchAll();
 } else {
-    $q = $db->prepare("SELECT s.*, u.full_name, ru.full_name AS reviewer FROM submissions s JOIN users u ON u.id=s.student_id
-                       LEFT JOIN users ru ON ru.id=s.reviewed_by WHERE s.student_id=? ORDER BY s.id DESC");
+        $q = $db->prepare("SELECT s.id, s.subject_code, s.assessment_title, s.submission_date, s.submission_ref, s.status,
+                              s.resubmit_count, s.reject_reason, s.reviewed_at, u.full_name, ru.full_name AS reviewer
+                       FROM submissions s JOIN users u ON u.id=s.student_id
+                       LEFT JOIN users ru ON ru.id=s.reviewed_by
+                       WHERE s.student_id=? ORDER BY s.id DESC");
     $q->execute([$u['id']]); $rows = $q->fetchAll();
 }
 $count = ['All'=>count($rows),'Pending'=>0,'Accepted'=>0,'Rejected'=>0];
