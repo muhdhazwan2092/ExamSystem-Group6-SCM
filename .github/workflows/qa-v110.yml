@@ -1,0 +1,443 @@
+name: ESRS QA v1.1.0
+# This is a post-release audit. No writes to the repository or the release.
+on:
+  push:
+    branches: [feature/qa-v110]
+    paths: [.github/workflows/qa-v110.yml]
+  pull_request:
+    branches: [develop]
+    paths: [.github/workflows/qa-v110.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Check out released ESRS source
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/v1.1.0
+          persist-credentials: false
+      - name: Prepare isolated PHP web root and empty data directory
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          test "$sha" = d17622f3a1f4e9cd4156f2d1221efce553bcf9de
+          mkdir -p evidence "$RUNNER_TEMP/esrs/data"
+          # Relative requires and links in ESRS expect a single web root.
+          # Copy unmodified scripts, not the bundled database.
+          cp config/config.php src/{auth,student,admin,shared}/*.php src/shared/{app.js,style.css} "$RUNNER_TEMP/esrs/"
+          test ! -e "$RUNNER_TEMP/esrs/data/exam.sqlite"
+          {
+            echo '## ESRS v1.1.0 | Post-release QA'
+            echo
+            echo "Tested commit: $sha"
+            echo
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            TZ=Asia/Kuala_Lumpur date '+Test date: %d %B %Y, %H:%M:%S MYT'
+            echo
+            echo 'Environment: temporary flat web root and clean SQLite database. No packaged data used.'
+          } | tee evidence/run.md >> "$GITHUB_STEP_SUMMARY"
+          cat evidence/run.md
+      - name: Install PHP 8.2, SQLite and PHPUnit
+        id: runtime
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_sqlite, mbstring, dom, xml, xmlwriter
+          tools: phpunit:11
+          coverage: none
+      - name: PHPUnit - six validation tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/SubmissionTest.php" <<'PHP'
+          <?php
+          use PHPUnit\Framework\TestCase;
+
+          final class SubmissionTest extends TestCase
+          {
+              private PDO $db;
+              private array $fields = [
+                  'subject_code' => ' deq3093 ', 'assessment_title' => ' QA exercise ',
+                  'submission_date' => '2026-12-17', 'submission_ref' => 'QA-1001'
+              ];
+
+              protected function setUp(): void
+              {
+                  $this->db = new PDO('sqlite::memory:');
+                  $this->db->exec('CREATE TABLE submissions(id INTEGER PRIMARY KEY, submission_ref TEXT UNIQUE)');
+              }
+
+              public function testCanonicalCodeAndTrimmedTitle(): void
+              {
+                  [$clean, $errors] = validate_submission($this->db, $this->fields);
+                  self::assertSame([], $errors);
+                  self::assertSame('DEQ3093', $clean['subject_code']);
+                  self::assertSame('QA exercise', $clean['assessment_title']);
+              }
+
+              public function testAllRequiredFieldsAreChecked(): void
+              {
+                  [, $errors] = validate_submission($this->db, []);
+                  self::assertEqualsCanonicalizing(array_keys($this->fields), array_keys($errors));
+              }
+
+              public function testInvalidCalendarDate(): void
+              {
+                  $row = $this->fields;
+                  $row['submission_date'] = '2026-02-30';
+                  [, $errors] = validate_submission($this->db, $row);
+                  self::assertArrayHasKey('submission_date', $errors);
+              }
+
+              public function testTitleBoundaries(): void
+              {
+                  foreach ([2 => true, 3 => false, 150 => false, 151 => true] as $length => $invalid) {
+                      $row = $this->fields;
+                      $row['assessment_title'] = str_repeat('A', $length);
+                      [, $errors] = validate_submission($this->db, $row);
+                      self::assertSame($invalid, isset($errors['assessment_title']));
+                  }
+              }
+
+              public function testReferenceMustBeUniqueAcrossRecords(): void
+              {
+                  $this->db->exec("INSERT INTO submissions VALUES(12,'QA-1001')");
+                  [, $errors] = validate_submission($this->db, $this->fields);
+                  self::assertArrayHasKey('submission_ref', $errors);
+              }
+
+              public function testEditingMayKeepTheSameReference(): void
+              {
+                  $this->db->exec("INSERT INTO submissions VALUES(12,'QA-1001')");
+                  [, $errors] = validate_submission($this->db, $this->fields, 12);
+                  self::assertSame([], $errors);
+              }
+          }
+          PHP
+          phpunit --stderr --no-configuration --bootstrap "$RUNNER_TEMP/esrs/config.php" \
+            --testdox --log-junit evidence/unit.xml "$RUNNER_TEMP/SubmissionTest.php" 2>&1 | tee evidence/phpunit.txt
+      - name: Prepare test accounts and HTTP runner
+        id: stage
+        if: ${{ !cancelled() && steps.prep.outcome == 'success' && steps.runtime.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/esrs"
+          php <<'PHP'
+          <?php
+          require 'config.php';
+          // Local test accounts exist only on the ephemeral runner.
+          $pw = bin2hex(random_bytes(16));
+          file_put_contents(dirname(__DIR__).'/qa-key.txt', $pw);
+          $insert = $db->prepare('INSERT INTO users(username,password_hash,full_name,role) VALUES(?,?,?,?)');
+          foreach (['qaowner' => 'student', 'qaother' => 'student', 'qareviewer' => 'admin'] as $name => $role) {
+              $insert->execute([$name, password_hash($pw, PASSWORD_DEFAULT), $name, $role]);
+          }
+          PHP
+          chmod 600 "$RUNNER_TEMP/qa-key.txt"
+          if ! command -v pdftotext >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils || echo 'PDF reader unavailable. T21 will be blocked.'
+          fi
+      - name: Regression T01 to T22 and separate rejection reason check
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          php -d display_errors=0 -S 127.0.0.1:8988 -t "$RUNNER_TEMP/esrs" > "$RUNNER_TEMP/esrs-server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          curl --retry 5 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8988/index.php -o /dev/null
+          python3 - <<'PY'
+          """ESRS v1.1.0 regression checks. Localhost only, synthetic records only."""
+          from pathlib import Path
+          from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler
+          from urllib.parse import urlencode, urlsplit
+          from urllib.error import HTTPError
+          import re, os, csv, sqlite3, subprocess, shutil, html
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          out = Path("evidence")
+          key = (tmp / 'qa-key.txt').read_text().strip()
+          db = sqlite3.connect(tmp / 'esrs/data/exam.sqlite', isolation_level=None)
+          db.row_factory = sqlite3.Row
+          ids = {row['username']: row['id'] for row in db.execute("SELECT id,username FROM users")}
+          OWNER, OTHER, ADMIN = 'qaowner', 'qaother', 'qareviewer'
+          reason = "Please correct the course title"
+          def check(condition, msg):
+              if not condition:
+                  raise AssertionError(msg)
+          def fields(ref, title="QA Coursework"):
+              return dict(subject_code='DEQ3093', assessment_title=title, submission_date='2026-12-17', submission_ref=ref)
+          def seed(ref, state="Pending"):
+              cursor = db.execute("""INSERT INTO submissions(student_id,subject_code,assessment_title,submission_date,
+                  submission_ref,status,created_at,reject_reason,reviewed_by,reviewed_at)
+                  VALUES(?, 'DEQ3093','QA Coursework','2026-12-17',?,?,'2026-12-17 10:00:00',?,?,?)""",
+                  (ids[OWNER],ref,state,reason if state=='Rejected' else None,
+                   ids[ADMIN] if state!='Pending' else None,'2026-12-17 11:00:00' if state!='Pending' else None))
+              return cursor.lastrowid
+          def record(i):
+              return db.execute('SELECT * FROM submissions WHERE id=?',(i,)).fetchone()
+          def lookup(ref):
+              return db.execute('SELECT * FROM submissions WHERE submission_ref=?',(ref,)).fetchone()
+          def csrf(body):
+              m = re.search(r'name="csrf"\s+value="([^"]+)"', body)
+              if not m: raise RuntimeError("Missing CSRF field")
+              return m.group(1)
+          class Session:
+              def __init__(self):
+                  self.client = build_opener(ProxyHandler({}),HTTPCookieProcessor())
+                  self.token = None
+              def visit(self,path,post=None,code=200):
+                  data = None if post is None else urlencode(dict(post,csrf=self.token)).encode()
+                  try:
+                      r = self.client.open('http://127.0.0.1:8988/'+path, data, timeout=8)
+                  except HTTPError as e:
+                      r = e
+                  with r:
+                      self.path = urlsplit(r.geturl()).path
+                      body = r.read().decode('utf-8','replace')
+                      check(r.status == code, f'{path} returned HTTP {r.status}, expected {code}')
+                      return body
+              def login(self, name=OWNER, password=key):
+                  self.token = csrf(self.visit("index.php"))
+                  page = self.visit("index.php",dict(username=name,password=password))
+                  if password == key:
+                      expected = "Submission records" if name==ADMIN else "My submissions"
+                      check(self.path=='/dashboard.php' and expected in page, "Expected role dashboard missing")
+                      self.token = csrf(page if name==ADMIN else self.visit("add.php"))
+                  return page
+              def decide(self, i, choice, why=''):
+                  return self.visit("review.php",dict(id=i,decision=choice,reason=why))
+              def edit(self,i,ref):
+                  return self.visit("edit.php?id="+str(i),dict(fields(ref,'Corrected title'),id=i))
+
+          class Blocked(Exception): pass
+          results = []
+          def case(n, label):
+              def run(fn):
+                  try:
+                      note = fn()
+                      result = 'PASS'
+                  except AssertionError as e:
+                      result,note='FAIL',str(e)
+                  except Exception as e:
+                      result,note='BLOCKED',type(e).__name__+': '+str(e)[:135]
+                  note = str(note).replace(key,'[hidden]').replace('\n',' ').replace('|','/')
+                  print(n,result,label,'-',note,flush=True)
+                  results.append((n,label,result,note))
+                  return fn
+              return run
+
+          # One pending row keeps the administrator review form available.
+          seed('QA-ANCHOR')
+          s,a,b = Session(),Session(),Session()
+          @case('T01','Student and administrator login')
+          def t01():
+              s.login()
+              a.login(ADMIN)
+              return 'Student and administrator reached the correct dashboards'
+          @case('T02','Incorrect password')
+          def t02():
+              x=Session()
+              page=x.login(OWNER,'wrong-test-value')
+              check('Username or password is incorrect' in page,'Login error missing')
+              x.visit('dashboard.php')
+              check(x.path=='/index.php','Unexpected access to dashboard')
+              return 'Error displayed and dashboard unavailable'
+          @case('T03','Protected page after logout')
+          def t03():
+              x=Session()
+              x.login()
+              x.visit('logout.php')
+              page=x.visit('dashboard.php')
+              check(x.path=='/index.php' and 'name="username"' in page,'Login prompt missing')
+              return 'Protected page redirected to login'
+          @case('T04','Student and administrator page')
+          def t04():
+              s.visit('reject.php',code=403)
+              return 'Student request returned HTTP 403'
+          @case('T05','Add a valid record')
+          def t05():
+              page=s.visit('add.php',fields('QA-T05'))
+              row=lookup('QA-T05')
+              check(row and row['status']=='Pending' and row['student_id']==ids[OWNER] and 'QA-T05' in page,
+                    'Owned Pending record missing from database or screen')
+              return 'Pending record visible and stored for owner'
+          @case('T06','Invalid submission')
+          def t06():
+              page=s.visit('add.php',fields('QA-T06',''))
+              check('assessment_title-e' in page and lookup('QA-T06') is None,'Validation or non-save check failed')
+              return 'Missing title flagged and record not inserted'
+          @case('T07','Record survives re-login')
+          def t07():
+              x=Session()
+              x.login()
+              x.visit('add.php',fields('QA-T07'))
+              x.visit('logout.php')
+              check('QA-T07' in x.login(),'Reference missing after re-login')
+              return 'Saved reference shown after new login'
+          @case('T08','Update Pending')
+          def t08():
+              i=seed('QA-T08')
+              s.edit(i,'QA-T08')
+              row=record(i)
+              check(row and row['status']=='Pending' and row['assessment_title']=='Corrected title','Pending edit not persisted')
+              return 'Title updated and status still Pending'
+          @case('T09','No ordinary edit after decision')
+          def t09():
+              i=seed('QA-T09A','Accepted')
+              s.edit(i,'QA-T09A')
+              row=record(i)
+              check(row['assessment_title']=='QA Coursework' and row['status']=='Accepted','Accepted record changed')
+              j=seed('QA-T09R','Rejected')
+              page=s.visit('edit.php?id='+str(j))
+              check('Resubmit your submission' in page and 'Edit submission' not in page,'Ordinary edit offered for Rejected record')
+              return 'Accepted edit denied and Rejected form reserved for resubmission'
+          def deletion(ref,status,allow):
+              i=seed(ref,status)
+              page=s.visit('dashboard.php')
+              rows=re.findall(r'<tr data-status=.*?</tr>',page,flags=re.S)
+              target=next((r for r in rows if '<code>'+ref+'</code>' in r),None)
+              check(target is not None,'Target absent before deletion')
+              button='action="delete.php"' in target
+              s.visit('delete.php',{'id':i})
+              row=record(i)
+              note=f'Delete form present = {button}, record removed = {row is None}'
+              check(button==allow and (row is None)==allow and (allow or row['status']==status),note)
+              return note
+          @case('T10','Delete own Pending')
+          def t10(): return deletion('QA-T10','Pending',True)
+          @case('T11','Delete own Rejected per FR3')
+          def t11(): return deletion('QA-T11','Rejected',True)
+          @case('T12','Prevent deletion of Accepted')
+          def t12(): return deletion('QA-T12','Accepted',False)
+          @case('T13','Record ownership')
+          def t13():
+              i=seed('QA-T13')
+              check('QA-T13' not in b.login(OTHER),'Other student could see reference')
+              b.visit('edit.php?id='+str(i),code=404)
+              return 'Reference absent and edit request returned HTTP 404'
+          @case('T14','Accept Pending')
+          def t14():
+              i=seed('QA-T14')
+              a.decide(i,'Accepted')
+              row=record(i)
+              check(row['status']=='Accepted' and row['reviewed_by']==ids[ADMIN],'Acceptance or reviewer not saved')
+              return 'Accepted with correct reviewer'
+          @case('T15','Reject with reason')
+          def t15():
+              i=seed('QA-T15')
+              a.decide(i,'Rejected',reason)
+              row=record(i)
+              check(row['status']=='Rejected' and row['reject_reason']==reason,'Decision or reason missing')
+              return 'Rejected and reason stored'
+          @case('T16','Reject without reason')
+          def t16():
+              i=seed('QA-T16')
+              page=a.decide(i,'Rejected')
+              check('Enter a rejection reason' in page and record(i)['status']=='Pending','Validation or status check failed')
+              return 'Validation displayed and status stayed Pending'
+          @case('T17','No second decision')
+          def t17():
+              for state,action in [('Accepted','Rejected'),('Rejected','Accepted')]:
+                  i=seed('QA-T17'+state,state)
+                  original=dict(record(i))
+                  page=a.decide(i,action,reason)
+                  check('not Pending' in page and dict(record(i))==original,'A decided record was processed again')
+              return 'Both non-Pending records unchanged'
+          @case('T18','Show reason to owner')
+          def t18():
+              seed('QA-T18','Rejected')
+              rows=re.findall(r'<tr data-status=.*?</tr>',s.visit('dashboard.php'),flags=re.S)
+              check(any('QA-T18' in r and reason in r for r in rows),'Reason missing on the correct row')
+              return 'Student sees the saved reason on the correct record'
+          @case('T19','Correct and resubmit')
+          def t19():
+              i=seed('QA-T19','Rejected')
+              s.edit(i,'QA-T19')
+              row=record(i)
+              check(row['status']=='Pending' and row['resubmit_count']==1 and row['assessment_title']=='Corrected title',
+                    'Resubmission did not save the correction and return to Pending')
+              return 'Corrected title saved, status Pending and count 1'
+          @case('T20','No resubmission of Accepted or Pending')
+          def t20():
+              for state in ['Pending','Accepted']:
+                  ref='QA-T20'+state
+                  i=seed(ref,state)
+                  page=s.visit('edit.php?id='+str(i))
+                  check('Resubmit your submission' not in page,'Resubmit form displayed')
+                  s.edit(i,ref)
+                  row=record(i)
+                  check(row['status']==state and row['resubmit_count']==0,'Resubmission incorrectly recorded')
+              return 'No resubmission form or counter change for either state'
+          @case('T21','Print own submission as PDF')
+          def t21():
+              i=seed('QA-T21')
+              check('href="export.php?id='+str(i)+'"' in s.visit('dashboard.php'),'Export link missing')
+              page=s.visit('export.php?id='+str(i))
+              check('window.print()' in page,'Print action missing')
+              chrome=shutil.which('google-chrome') or shutil.which('chromium')
+              if not chrome or not shutil.which('pdftotext'): raise Blocked('Chrome or pdftotext missing')
+              path=tmp/'T21.html'
+              path.write_text(page,encoding='utf8')
+              pdf=(out/'T21.pdf').resolve()
+              subprocess.run([chrome,'--headless','--disable-gpu','--no-pdf-header-footer','--disable-background-networking',
+                  '--user-data-dir='+str(tmp/'qa-chrome'),'--print-to-pdf='+str(pdf),path.as_uri()],
+                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=40)
+              check(pdf.exists() and pdf.read_bytes().startswith(b'%PDF-'),'Valid PDF missing')
+              text=' '.join(subprocess.check_output(['pdftotext',str(pdf),'-'],text=True).split())
+              for value in ['QA-T21','DEQ3093','QA Coursework','17 Dec 2026',OWNER,'Pending']:
+                  check(value in text,'PDF field missing: '+value)
+              return 'Authenticated HTML printed using headless Chrome. Six PDF fields verified'
+          @case('T22','Export restricted to owner')
+          def t22():
+              i=seed('QA-T22')
+              x=Session()
+              x.login(OTHER)
+              page=x.visit('export.php?id='+str(i),code=403)
+              check('QA-T22' not in page and 'Access denied' in page,'Unexpected response content')
+              return 'Second test student received HTTP 403 without record content'
+          @case('S19','Additional SRS check for prior reason')
+          def supplemental():
+              i=seed('QA-S19','Rejected')
+              s.edit(i,'QA-S19')
+              row=record(i)
+              check(row['status']=='Pending','Expected Pending after resubmission')
+              check(not row['reject_reason'],'Prior rejection reason still stored on Pending record')
+              return 'Prior active reason cleared'
+
+          cases=[r for r in results if r[0].startswith('T')]
+          check([r[0] for r in cases]==[f'T{i:02d}' for i in range(1,23)],'Missing or duplicate test ID')
+          counts={k:sum(r[2]==k for r in cases) for k in ('PASS','FAIL','BLOCKED')}
+          with (out/'regression.csv').open('w',newline='') as f:
+              writer=csv.writer(f)
+              writer.writerow(['ID','Scenario','Result','Observation'])
+              writer.writerows(results)
+          summary=['### Table 18 regression results','', ' · '.join(f'{k} {v}' for k,v in counts.items())+' · Total 22',
+                   '', 'S19 is a separate SRS check and does not count towards the 22 cases.',
+                   '', '| ID | Test | Result | Observation |','|---|---|---|---|']
+          summary.extend('| '+' | '.join(r)+' |' for r in results)
+          report='\n'.join(summary)+'\n'
+          print(report)
+          (out/'regression.md').write_text(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: f.write(report)
+          db.close()
+          raise SystemExit(1 if any(r[2]!='PASS' for r in results) else 0)
+          PY
+      - name: Keep QA evidence even on test failure
+        if: ${{ always() && steps.prep.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ESRS-v110-QA-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14
