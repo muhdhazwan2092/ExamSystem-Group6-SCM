@@ -16,7 +16,8 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
     if (!$errors) {
         if ($isResub) {
             $db->prepare("UPDATE submissions SET subject_code=?,assessment_title=?,submission_date=?,submission_ref=?,
-                          status='Pending', resubmit_count=resubmit_count+1, reviewed_by=NULL, reviewed_at=NULL
+                          status='Pending', resubmit_count=resubmit_count+1,
+                          reject_reason=NULL, reviewed_by=NULL, reviewed_at=NULL
                           WHERE id=? AND student_id=? AND status='Rejected'")
                ->execute([$d['subject_code'],$d['assessment_title'],$d['submission_date'],$d['submission_ref'],$id,$u['id']]);
             audit($db, 'RESUBMIT', $id, $d['submission_ref']);
