@@ -30,13 +30,14 @@ include 'header.php';
     <p class="sub"><?php if ($isAdmin): ?>
       <?= $count['Pending'] ? '<b>' . $count['Pending'] . '</b> waiting for your review.' : 'Nothing is waiting for review.' ?>
       <?php else: ?>
-      <?php if ($count['Rejected']): ?><b><?= $count['Rejected'] ?></b> rejected. Read the reason, fix the record and resubmit it.
+      <?php if ($count['Rejected']): ?><b><?= $count['Rejected'] ?></b> rejected. Read the reason, then correct and resubmit the record or delete it.
       <?php elseif ($count['Pending']): ?>You have <b><?= $count['Pending'] ?></b> pending. You can still edit or delete these.
       <?php else: ?>Add a submission to start tracking it.<?php endif; ?>
       <?php endif; ?></p>
   </div>
   <?php if (!$isAdmin): ?><a class="btn" href="add.php">+ Add submission</a><?php endif; ?>
 </div>
+
 
 <?php if ($rows): ?>
 <div class="toolbar">
@@ -48,6 +49,7 @@ include 'header.php';
   <div class="search"><label class="sr" for="q">Search records</label>
     <input id="q" type="search" placeholder="Search code, title or reference" autocomplete="off"></div>
 </div>
+
 
 <div class="table-wrap"><table id="rec">
   <thead><tr>
@@ -68,8 +70,6 @@ include 'header.php';
       <?php if ($r['status']==='Rejected' && $r['reject_reason']): ?>
         <div class="reason"><b>Reason:</b> <?= nl2br(e($r['reject_reason'])) ?>
           <small><?= e($r['reviewer'] ?: 'Administrator') ?><?= $r['reviewed_at'] ? ' · ' . e(date('j M Y', strtotime($r['reviewed_at']))) : '' ?></small></div>
-      <?php elseif ($r['status']==='Pending' && $r['resubmit_count'] > 0 && $r['reject_reason']): ?>
-        <div class="reason old"><b>Earlier rejection:</b> <?= nl2br(e($r['reject_reason'])) ?></div>
       <?php endif; ?>
     </div></td>
     <td class="actions">
@@ -77,9 +77,6 @@ include 'header.php';
     <?php if ($r['status']==='Pending'): ?>
       <?php if (!$isAdmin): ?>
         <a class="btn ghost sm" href="edit.php?id=<?= $id ?>">Edit</a>
-        <form method="post" action="delete.php" class="js-confirm"
-              data-title="Delete this record?" data-msg="<?= e($label) ?> (<?= e($r['submission_ref']) ?>) will be removed. This cannot be undone." data-ok="Delete record" data-tone="danger">
-          <?= csrf_field() ?><input type="hidden" name="id" value="<?= $id ?>"><button class="btn danger-o sm">Delete</button></form>
       <?php else: ?>
         <form method="post" action="review.php" class="js-confirm"
               data-title="Accept this record?" data-msg="<?= e($label) ?> from <?= e($r['full_name']) ?>. The student will no longer be able to change it." data-ok="Accept record">
@@ -93,12 +90,18 @@ include 'header.php';
     <?php else: ?>
       <span class="locked" title="Decided records cannot be changed">Decided<?php if ($r['reviewed_at']): ?> <?= e(date('j M', strtotime($r['reviewed_at']))) ?><?php endif; ?></span>
     <?php endif; ?>
+    <?php if (!$isAdmin && in_array($r['status'], ['Pending', 'Rejected'], true)): ?>
+        <form method="post" action="delete.php" class="js-confirm"
+              data-title="Delete this record?" data-msg="<?= e($label) ?> (<?= e($r['submission_ref']) ?>) will be removed. This cannot be undone." data-ok="Delete record" data-tone="danger">
+          <?= csrf_field() ?><input type="hidden" name="id" value="<?= $id ?>"><button class="btn danger-o sm">Delete</button></form>
+    <?php endif; ?>
     </td>
   </tr>
   <?php endforeach; ?>
   </tbody>
 </table></div>
 <div class="empty" id="no-match" hidden><p><b>No matching records.</b></p><p class="hint">Try a different search or choose All.</p></div>
+
 
 <?php else: ?>
 <div class="empty">
