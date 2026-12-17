@@ -1,5 +1,6 @@
 <?php
 // Records page - CR-003 optimised queries
+// Records page - CR-002 export link
 require 'config.php';
 $u = require_login();
 $isAdmin = $u['role'] === 'admin';
@@ -72,6 +73,7 @@ include 'header.php';
       <?php endif; ?>
     </div></td>
     <td class="actions">
+    <?php if (!$isAdmin): ?><a class="btn ghost sm" href="export.php?id=<?= $id ?>" target="_blank">Export PDF</a><?php endif; ?>
     <?php if ($r['status']==='Pending'): ?>
       <?php if (!$isAdmin): ?>
         <a class="btn ghost sm" href="edit.php?id=<?= $id ?>">Edit</a>
