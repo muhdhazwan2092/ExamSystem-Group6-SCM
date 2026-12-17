@@ -1,4 +1,5 @@
 <?php
+// Records page - CR-002 export link
 require 'config.php';
 $u = require_login();
 $isAdmin = $u['role'] === 'admin';
